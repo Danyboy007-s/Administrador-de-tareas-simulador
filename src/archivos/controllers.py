@@ -47,6 +47,7 @@ MB = 1024 * 1024
 
 class SistemaArchivos:
     def __init__(self):
+        self.papelera = []
         self.raiz = self.cargar()
         if self.raiz is None:
             self.raiz = Elemento("/", CARPETA)
@@ -74,32 +75,51 @@ class SistemaArchivos:
     # ------------------------------------------------------------------
 
     def cargar(self):
-        # Devuelve la carpeta raíz con todo el árbol, o None si no hay datos.
         if not RUTA.exists():
             return None
+
         texto = RUTA.read_text(encoding="utf-8").strip()
+
         if not texto:
             return None
+
         try:
-            raiz = Elemento.from_dict(json.loads(texto))
+            datos = json.loads(texto)
+
+            # Compatibilidad con el formato anterior y el nuevo.
+            if "sistema" in datos:
+                datos_sistema = datos["sistema"]
+                self.papelera = datos.get("papelera", [])
+            else:
+                datos_sistema = datos
+                self.papelera = []
+
+            raiz = Elemento.from_dict(datos_sistema)
+
             if not raiz.es_carpeta():
                 raise ValueError("la raíz no es una carpeta")
+
             return raiz
+
         except (ValueError, TypeError, KeyError, AttributeError) as error:
-            # El JSON está dañado (por ejemplo, se editó a mano). En vez de que
-            # el programa no arranque, se guarda una copia del archivo malo y
-            # se empieza con los datos de ejemplo.
             respaldo = RUTA.with_name(RUTA.name + ".danado")
             RUTA.replace(respaldo)
-            print(f"Aviso: {RUTA.name} estaba dañado ({error}); se guardó como {respaldo.name}")
+            print(
+                f"Aviso: {RUTA.name} estaba dañado ({error}); "
+                f"se guardó como {respaldo.name}"
+            )
             return None
 
     def guardar(self):
-        # Basta con guardar la raíz: to_dict() recorre todo el árbol.
-        # La carpeta data/ se crea si no existe (los JSON no se suben a Git).
         RUTA.parent.mkdir(exist_ok=True)
+
+        datos = {
+            "sistema": self.raiz.to_dict(),
+            "papelera": self.papelera,
+        }
+
         RUTA.write_text(
-            json.dumps(self.raiz.to_dict(), indent=2, ensure_ascii=False),
+            json.dumps(datos, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
 
@@ -220,18 +240,182 @@ class SistemaArchivos:
         return elemento.to_dict()
 
     def eliminar(self, ruta):
-        # Eliminar necesita permiso de ESCRITURA en la carpeta PADRE, no en el
-        # elemento (en Linux pasa igual: borrar es cambiar la carpeta que lo contiene).
+        partes = self._partes(ruta)
         padre, nombre = self._buscar_padre(ruta)
+
         self._exigir(padre, "escritura", "eliminar en")
+
         elemento = padre.buscar_hijo(nombre)
+
         if elemento is None:
             raise FileNotFoundError(f"No existe '{nombre}'")
+
+        # Guardar información para poder restaurarlo.
+        registro = {
+            "elemento": elemento.to_dict(),
+            "ruta_original": "/" + "/".join(partes),
+            "eliminado": ahora(),
+        }
+
+        # Retirar el elemento de su ubicación actual.
         padre.hijos.remove(elemento)
         padre.modificado = ahora()
+
+        # Enviarlo a la papelera.
+        self.papelera.append(registro)
+
         self.guardar()
+
         return elemento.to_dict()
 
+
+    def copiar(self, ruta_origen, ruta_destino):
+        """Copia un archivo o carpeta completa a otra carpeta."""
+
+        elemento = self._buscar(ruta_origen)
+        destino = self._buscar(ruta_destino)
+
+        if not destino.es_carpeta():
+            raise ValueError("El destino debe ser una carpeta")
+
+        self._exigir(destino, "escritura", "pegar en")
+
+        # Para copiar una carpeta se necesita poder leerla y entrar en ella.
+        def comprobar_lectura(elemento_actual):
+            self._exigir(elemento_actual, "lectura", "copiar")
+
+            if elemento_actual.es_carpeta():
+                self._exigir(elemento_actual, "ejecucion", "entrar a")
+
+                for hijo in elemento_actual.hijos:
+                    comprobar_lectura(hijo)
+
+        comprobar_lectura(elemento)
+
+        if destino.buscar_hijo(elemento.nombre) is not None:
+            raise FileExistsError(
+                f"Ya existe '{elemento.nombre}' en la carpeta de destino"
+            )
+
+        # Crear una copia independiente de todo el elemento.
+        copia = Elemento.from_dict(elemento.to_dict())
+
+        destino.hijos.append(copia)
+        destino.modificado = ahora()
+
+        self.guardar()
+
+        return copia.to_dict()
+
+    def mover(self, ruta_origen, ruta_destino):
+        """Mueve un archivo o carpeta a otra carpeta."""
+
+        partes = self._partes(ruta_origen)
+
+        if not partes:
+            raise ValueError("No se puede mover la raíz del sistema")
+
+        padre_origen, nombre = self._buscar_padre(ruta_origen)
+        destino = self._buscar(ruta_destino)
+
+        if not destino.es_carpeta():
+            raise ValueError("El destino debe ser una carpeta")
+
+        self._exigir(padre_origen, "escritura", "mover desde")
+        self._exigir(destino, "escritura", "pegar en")
+
+        elemento = padre_origen.buscar_hijo(nombre)
+
+        if elemento is None:
+            raise FileNotFoundError(f"No existe '{nombre}'")
+
+        # Evitar mover una carpeta dentro de sí misma o de sus descendientes.
+        if elemento.es_carpeta():
+            ruta_elemento = "/" + "/".join(partes)
+            ruta_destino_normalizada = "/" + "/".join(
+                self._partes(ruta_destino)
+            )
+
+            if (
+                ruta_destino_normalizada == ruta_elemento
+                or ruta_destino_normalizada.startswith(ruta_elemento + "/")
+            ):
+                raise ValueError(
+                    "No se puede mover una carpeta dentro de sí misma"
+                )
+
+        if destino.buscar_hijo(nombre) is not None:
+            raise FileExistsError(
+                f"Ya existe '{nombre}' en la carpeta de destino"
+            )
+
+        # Retirar del origen y colocar en el destino.
+        padre_origen.hijos.remove(elemento)
+        destino.hijos.append(elemento)
+
+        momento = ahora()
+        padre_origen.modificado = momento
+        destino.modificado = momento
+        elemento.modificado = momento
+
+        self.guardar()
+
+        return elemento.to_dict()
+
+    def listar_papelera(self):
+        return [
+            {
+                "nombre": registro["elemento"]["nombre"],
+                "tipo": registro["elemento"]["tipo"],
+                "tamano": registro["elemento"]["tamano"],
+                "ruta_original": registro["ruta_original"],
+                "eliminado": registro["eliminado"],
+            }
+            for registro in self.papelera
+        ]
+    def restaurar(self, indice):
+        if not isinstance(indice, int) or indice < 0 or indice >= len(self.papelera):
+            raise IndexError("Elemento de papelera no válido")
+
+        registro = self.papelera[indice]
+
+        # Recuperar la ruta donde estaba originalmente.
+        partes = self._partes(registro["ruta_original"])
+        ruta_padre = "/" + "/".join(partes[:-1])
+        nombre = partes[-1]
+
+        padre = self._buscar(ruta_padre)
+
+        if not padre.es_carpeta():
+            raise ValueError("La ubicación original no es una carpeta")
+
+        self._exigir(padre, "escritura", "restaurar en")
+
+        if padre.buscar_hijo(nombre) is not None:
+            raise FileExistsError(
+                f"Ya existe un elemento llamado '{nombre}' en la ubicación original"
+            )
+
+        elemento = Elemento.from_dict(registro["elemento"])
+
+        padre.hijos.append(elemento)
+        padre.modificado = ahora()
+
+        # Solo se retira de la papelera después de restaurarlo correctamente.
+        self.papelera.pop(indice)
+
+        self.guardar()
+
+        return elemento.to_dict()
+    def eliminar_definitivamente(self, indice):
+        if not isinstance(indice, int) or indice < 0 or indice >= len(self.papelera):
+            raise IndexError("Elemento de papelera no válido")
+
+        elemento = self.papelera.pop(indice)
+
+        self.guardar()
+
+        return elemento["elemento"]
     def instalar(self, nombre, tamano_mb):
         # Simula instalar un programa: crea un archivo ejecutable en
         # /programas con el tamaño indicado. No se descarga nada real.
